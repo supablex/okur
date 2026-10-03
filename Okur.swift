@@ -12,7 +12,8 @@ enum OCR {
     static func recognize(_ image: CGImage) -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
+        // Dil düzeltmesi Türkçe/Norveççe sözcükleri bozabiliyor (ılık→ilık, Østlandet→Øtlandet); kapalıyken daha isabetli
+        request.usesLanguageCorrection = false
         request.automaticallyDetectsLanguage = true
         let supported = Set((try? request.supportedRecognitionLanguages()) ?? [])
         request.recognitionLanguages = ["nb-NO", "tr-TR", "en-US"].filter(supported.contains)

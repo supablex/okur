@@ -12,7 +12,10 @@ swiftc -O build/Okur.swift -o "$APP/Contents/MacOS/Okur" -framework Cocoa -frame
 cp Info.plist "$APP/Contents/Info.plist"
 [[ -f AppIcon.icns ]] || swift Icon.swift
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$APP" >/dev/null
+# Sabit "designated requirement": izin cdhash'e değil bundle id'ye bağlanır,
+# böylece yeniden derlemelerde Ekran Kaydı izni kaybolmaz.
+codesign --force --sign - --identifier com.gurayyilmaz.okur \
+	-r='designated => identifier "com.gurayyilmaz.okur"' "$APP" >/dev/null
 if [[ "$1" == "install" ]]; then
 	osascript -e 'tell application id "com.gurayyilmaz.okur" to quit' 2>/dev/null || true
 	for i in {1..25}; do pgrep -xq Okur || break; sleep 0.2; done
