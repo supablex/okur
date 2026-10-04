@@ -2,6 +2,7 @@
 import Cocoa
 import Vision
 import Carbon
+import ScreenCaptureKit
 import ServiceManagement
 import UniformTypeIdentifiers
 import NaturalLanguage
@@ -131,6 +132,205 @@ enum DeepL {
     }
 }
 
+// MARK: - Alan seçimi (macshot yöntemi)
+// `screencapture -i` bazı tam ekran uygulamalarda fare hareket edince iptal oluyor.
+// Bunun yerine ekran önce donduruluyor, seçim kendi panelimizde yapılıyor. Panel
+// uygulamayı aktive etmiyor; böylece tam ekran uygulamanın Space'inden çıkılmıyor.
+struct ScreenShot {
+    let screen: NSScreen
+    let image: CGImage
+}
+
+enum ScreenGrabber {
+    @MainActor
+    static func grabAllScreens() async throws -> [ScreenShot] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // Yüzen düğme ve bildirim görüntüye girmesin
+        let ownApps = content.applications.filter { $0.processID == getpid() }
+        var shots: [ScreenShot] = []
+        for screen in NSScreen.screens {
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            guard let display = content.displays.first(where: { $0.displayID == number?.uint32Value }) else { continue }
+            let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+            let config = SCStreamConfiguration()
+            config.width = Int(screen.frame.width * screen.backingScaleFactor)
+            config.height = Int(screen.frame.height * screen.backingScaleFactor)
+            config.showsCursor = false
+            config.captureResolution = .best
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            shots.append(ScreenShot(screen: screen, image: image))
+        }
+        return shots
+    }
+}
+
+final class SelectionPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class SelectionView: NSView {
+    var onFinish: ((NSRect?) -> Void)?
+    private var start: NSPoint?
+    private var selection = NSRect.zero
+    private let dim = CAShapeLayer()
+    private let border = CAShapeLayer()
+    private let sizeLabel = NSTextField(labelWithString: "")
+
+    init(frame: NSRect, image: CGImage) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.contents = image
+        layer?.contentsGravity = .resize
+        dim.fillRule = .evenOdd
+        dim.fillColor = NSColor.black.withAlphaComponent(0.3).cgColor
+        border.fillColor = nil
+        border.strokeColor = NSColor.white.cgColor
+        border.lineWidth = 1
+        layer?.addSublayer(dim)
+        layer?.addSublayer(border)
+        sizeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        sizeLabel.textColor = .white
+        sizeLabel.drawsBackground = true
+        sizeLabel.backgroundColor = NSColor.black.withAlphaComponent(0.65)
+        sizeLabel.isHidden = true
+        addSubview(sizeLabel)
+        updateLayers()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        // .activeAlways: uygulama aktif olmasa da (tam ekran uygulama önde) imleç güncellenir
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseMoved, .cursorUpdate],
+                                       owner: self))
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.crosshair.set() }
+    override func mouseMoved(with event: NSEvent) { NSCursor.crosshair.set() }
+
+    override func mouseDown(with event: NSEvent) {
+        start = convert(event.locationInWindow, from: nil)
+        selection = .zero
+        updateLayers()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        selection = NSRect(x: min(start.x, p.x), y: min(start.y, p.y),
+                           width: abs(p.x - start.x), height: abs(p.y - start.y)).intersection(bounds)
+        updateLayers()
+        NSCursor.crosshair.set()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard start != nil else { return }
+        start = nil
+        onFinish?(selection.width >= 3 && selection.height >= 3 ? selection : nil)
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onFinish?(nil) }
+
+    override func keyDown(with event: NSEvent) {
+        if Int(event.keyCode) == kVK_Escape { onFinish?(nil) } else { super.keyDown(with: event) }
+    }
+
+    override func cancelOperation(_ sender: Any?) { onFinish?(nil) }
+
+    private func updateLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        if !selection.isEmpty { path.addRect(selection) }
+        dim.frame = bounds
+        dim.path = path
+        border.frame = bounds
+        border.path = selection.isEmpty ? nil : CGPath(rect: selection.insetBy(dx: 0.5, dy: 0.5), transform: nil)
+        CATransaction.commit()
+
+        sizeLabel.isHidden = selection.isEmpty
+        guard !selection.isEmpty else { return }
+        sizeLabel.stringValue = " \(Int(selection.width)) × \(Int(selection.height)) "
+        sizeLabel.sizeToFit()
+        let size = sizeLabel.frame.size
+        var origin = NSPoint(x: selection.minX, y: selection.minY - size.height - 4)
+        if origin.y < bounds.minY + 2 { origin.y = selection.minY + 4 }
+        origin.x = min(max(origin.x, bounds.minX + 2), bounds.maxX - size.width - 2)
+        sizeLabel.setFrameOrigin(origin)
+    }
+}
+
+/// Her ekranda dondurulmuş görüntüyü gösterir; seçilen alanı kırpıp döndürür.
+final class SelectionOverlay {
+    struct Result {
+        let image: CGImage
+        let pointSize: NSSize
+    }
+
+    private var panels: [NSPanel] = []
+    private var completion: ((Result?) -> Void)?
+
+    init(shots: [ScreenShot], completion: @escaping (Result?) -> Void) {
+        self.completion = completion
+        let mouse = NSEvent.mouseLocation
+        var keyPanel: (NSPanel, NSView)?
+        for shot in shots {
+            let frame = shot.screen.frame
+            let panel = SelectionPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                       backing: .buffered, defer: false)
+            panel.level = NSWindow.Level(257)
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
+            panel.isOpaque = true
+            panel.hasShadow = false
+            panel.backgroundColor = .black
+            panel.animationBehavior = .none
+            panel.acceptsMouseMovedEvents = true
+            let view = SelectionView(frame: NSRect(origin: .zero, size: frame.size), image: shot.image)
+            view.onFinish = { [weak self] rect in
+                self?.finish(rect.flatMap { Self.crop(shot.image, viewSize: frame.size, selection: $0) })
+            }
+            panel.contentView = view
+            panel.setFrame(frame, display: true)
+            panel.orderFrontRegardless()
+            panels.append(panel)
+            if keyPanel == nil || NSMouseInRect(mouse, frame, false) { keyPanel = (panel, view) }
+        }
+        if let (panel, view) = keyPanel {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(view)
+        }
+        NSCursor.crosshair.set()
+    }
+
+    private static func crop(_ image: CGImage, viewSize: NSSize, selection: NSRect) -> Result? {
+        let sx = CGFloat(image.width) / viewSize.width
+        let sy = CGFloat(image.height) / viewSize.height
+        let rect = CGRect(x: selection.minX * sx, y: (viewSize.height - selection.maxY) * sy,
+                          width: selection.width * sx, height: selection.height * sy).integral
+        guard let cropped = image.cropping(to: rect) else { return nil }
+        return Result(image: cropped, pointSize: selection.size)
+    }
+
+    private func finish(_ result: Result?) {
+        guard let completion else { return }
+        self.completion = nil
+        panels.forEach { $0.orderOut(nil) }
+        panels.removeAll()
+        NSCursor.arrow.set()
+        completion(result)
+    }
+}
+
 // MARK: - Pencere
 
 final class Panel: NSPanel {
@@ -204,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     let settingsMenu = NSMenu()
     let loginItem = NSMenuItem(title: "Girişte Başlat", action: #selector(toggleLogin), keyEquivalent: "")
     var capturing = false
+    var overlay: SelectionOverlay?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -266,38 +467,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     @objc func capture() {
         guard !capturing else { return }
-        capturing = true
-        let wasVisible = panel.isVisible
-        let front = NSWorkspace.shared.frontmostApplication
-        panel.orderOut(nil)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("okur-\(UUID().uuidString).png")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-i", "-x", url.path]
-        process.terminationHandler = { [weak self] _ in
-            // Resim tembel çözülür; dosya ancak okuma bittikten sonra silinmeli.
-            let text = OCR.image(at: url).map(OCR.recognize)
-            try? FileManager.default.removeItem(at: url)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.capturing = false
-                if let front, front != NSRunningApplication.current, NSWorkspace.shared.frontmostApplication != front {
-                    front.activate()
-                }
-                if let text {
-                    self.present(text)
-                } else if !CGPreflightScreenCaptureAccess() {
-                    self.present(nil, message: "Ekran Kaydı izni gerekli: ⚙︎ > Ekran Kaydı İzni…")
-                } else if wasVisible {
-                    self.panel.orderFrontRegardless()
-                }
-            }
+        guard CGPreflightScreenCaptureAccess() else {
+            present(nil, message: "Ekran Kaydı izni gerekli: ⚙︎ > Ekran Kaydı İzni…")
+            return
         }
-        do {
-            try process.run()
-        } catch {
-            capturing = false
-            present(nil, message: "Ekran yakalanamadı.")
+        capturing = true
+        Task { @MainActor [weak self] in
+            let shots = (try? await ScreenGrabber.grabAllScreens()) ?? []
+            guard let self else { return }
+            guard !shots.isEmpty else {
+                self.capturing = false
+                self.present(nil, message: "Ekran yakalanamadı.")
+                return
+            }
+            self.overlay = SelectionOverlay(shots: shots) { [weak self] result in
+                guard let self else { return }
+                self.overlay = nil
+                self.capturing = false
+                guard let result else { return }
+                self.read(result.image)
+            }
         }
     }
 
@@ -491,9 +680,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         panel.title = "Okur"
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
-        panel.level = .floating
+        // Tam ekran uygulamalar dahil her şeyin üzerinde görünsün.
+        panel.level = .statusBar
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.minSize = NSSize(width: 520, height: 180)
         panel.delegate = self
 

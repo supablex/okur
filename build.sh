@@ -8,7 +8,7 @@ rm -rf dist build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build
 cp Okur.swift build/
 swiftc -O build/Okur.swift -o "$APP/Contents/MacOS/Okur" -framework Cocoa -framework Vision -framework Carbon \
-	-framework ServiceManagement -framework UniformTypeIdentifiers -framework NaturalLanguage
+	-framework ServiceManagement -framework UniformTypeIdentifiers -framework NaturalLanguage -framework ScreenCaptureKit
 cp Info.plist "$APP/Contents/Info.plist"
 [[ -f AppIcon.icns ]] || swift Icon.swift
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
